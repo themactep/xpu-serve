@@ -112,7 +112,8 @@ std::string mib(int64_t bytes) {
 struct DeviceTally {
     std::atomic<size_t> bytes{0};
     std::atomic<size_t> buffers{0};
-    size_t limit = 0;  // global_mem_size less 1/128 for the driver's own (kernels, command lists)
+    size_t limit = 0;      // what the device hands out: global_mem_size less 1/128, or its largest allocation
+    size_t max_alloc = 0;  // max_mem_alloc_size: the largest single buffer
     std::string name;
 };
 
@@ -124,7 +125,18 @@ DeviceTally& tally(const sycl::device& d) {
     if (t == nullptr) {
         t = std::make_unique<DeviceTally>();
         const size_t total = d.get_info<sycl::info::device::global_mem_size>();
+        t->max_alloc = d.get_info<sycl::info::device::max_mem_alloc_size>();
         t->limit = total - total / 128;
+        // A discrete card's driver keeps a share of the memory it reports (the Arc Pro B70 states 31.89 GiB, places
+        // 30.30 at most in one allocation): the largest allocation it names bounds what the KV cache, a step's arena
+        // and the weights take together, while a request past it returns nullptr rather than a refusal. An integrated
+        // GPU's largest allocation bounds one buffer only, not the memory its sessions share with the system (4 GiB
+        // against 86).
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+        const bool unified = d.get_info<sycl::info::device::host_unified_memory>();
+#pragma clang diagnostic pop
+        if (!unified && t->max_alloc > 0 && t->max_alloc < t->limit) t->limit = t->max_alloc;
         t->name = d.get_info<sycl::info::device::name>();
     }
     return *t;
@@ -1068,36 +1080,49 @@ public:
         return n;
     }
 
-    // The graph's inputs into the plan's memory, each as the device stores it (a float input narrower than that
-    // widened): a small one through the session's staging, a large one from its host tensor (`keep_alive`: those, or
-    // their widened copies, until the copies are done). Returns where in the staging the outputs' part starts.
+    // The graph's inputs into the plan's memory, each as the device stores it (a float input of another width
+    // converted: widened, or narrowed to an f16 session): a small one through the session's staging, a large one from
+    // its host tensor (`keep_alive`: those, or their converted copies, until the copies are done). Returns where in the
+    // staging the outputs' part starts.
     size_t upload_inputs(const Plan& plan, const TensorMap& inputs, std::vector<HostTensor>& keep_alive) {
         size_t at = 0;
         for (const Value& v : graph_.inputs()) {
             const HostTensor& t = inputs.at(input_name(v));
             const DType device = dt(v);
             const size_t bytes = static_cast<size_t>(t.numel()) * dtype_size(device);
-            XS_CHECK(t.dtype() == device || (is_float(t.dtype()) && device == DType::F32), "sycl: input ",
+            XS_CHECK(t.dtype() == device || (is_float(t.dtype()) && is_float(device)), "sycl: input ",
                      input_name(v), " is ", dtype_name(t.dtype()), "; the device stores it as ", dtype_name(device));
+            const auto convert = [&](void* dst) {
+                const size_t n = static_cast<size_t>(t.numel());
+                if (device == DType::F32) {
+                    if (t.dtype() == DType::F16) {
+                        convert_f16_to_f32(t.data<uint16_t>(), static_cast<float*>(dst), n);
+                    } else {
+                        convert_bf16_to_f32(t.data<uint16_t>(), static_cast<float*>(dst), n);
+                    }
+                } else if (t.dtype() == DType::F32) {
+                    convert_f32_to_f16(t.data<float>(), static_cast<uint16_t*>(dst), n);
+                } else {
+                    convert_bf16_to_f16(t.data<uint16_t>(), static_cast<uint16_t*>(dst), n);
+                }
+            };
             const void* src = nullptr;
             const size_t room = staged_bytes(bytes, shared_.staging.most_in());
             if (room > 0) {
                 char* staged = shared_.staging.get() + at;
                 if (t.dtype() == device) {
                     std::memcpy(staged, t.raw(), bytes);
-                } else if (t.dtype() == DType::F16) {
-                    convert_f16_to_f32(t.data<uint16_t>(), reinterpret_cast<float*>(staged),
-                                       static_cast<size_t>(t.numel()));
                 } else {
-                    convert_bf16_to_f32(t.data<uint16_t>(), reinterpret_cast<float*>(staged),
-                                        static_cast<size_t>(t.numel()));
+                    convert(staged);
                 }
                 src = staged;
                 at += room;
+            } else if (t.dtype() == device) {
+                src = t.raw();
             } else {
-                const bool narrow = t.dtype() != device;
-                src = keep_alive.emplace_back(narrow ? HostTensor::from_vector(DType::F32, t.shape(), t.to_f32()) : t)
-                          .raw();
+                HostTensor converted(device, t.shape());
+                convert(converted.raw());
+                src = keep_alive.emplace_back(std::move(converted)).raw();
             }
             q_.memcpy(ptr(plan, v), src, bytes);
             if (trace_) {
@@ -2027,8 +2052,11 @@ private:
                     stack.push_back(c);
                     continue;
                 }
+                // Attention reads q f32 and the bias a key f32 (check_ops): only its keys and values may narrow, and a
+                // sparse attention's indexer's (its bias and sinks are f32 too).
                 if (!((kind == OpKind::MatMul && k == 1) || (kind == OpKind::Gather && k == 0) ||
-                      (kind == OpKind::ExpertMatMul && k == 1) || (kind == OpKind::Attention && k > 0) ||
+                      (kind == OpKind::ExpertMatMul && k == 1) ||
+                      (kind == OpKind::Attention && (k == 1 || k == 2)) ||
                       (kind == OpKind::SparseAttention && (k == 1 || k == 2 || k == 4 || k == 5)) ||
                       (kind == OpKind::Conv2d && k == 1) ||
                       (kind == OpKind::BiLstm && (k == 1 || k == 2 || k == 5 || k == 6)))) {
@@ -7417,7 +7445,11 @@ public:
             log::debug("sycl: a run of ", tokens, " tokens: arena ", n.arena >> 20, " MiB, scratch ", n.scratch >> 20,
                        " MiB");
             const auto others = static_cast<int64_t>(t.bytes.load()) - ws.bytes();
-            return others + ws.bytes_with(n.arena, n.scratch) + kLaterBytes <= static_cast<int64_t>(t.limit);
+            // The arena and the scratch are one buffer each: a card that hands out less in one than in all of it at
+            // once (an integrated GPU's 4 GiB against its 86) takes neither past that.
+            return SyclWorkspace::arena_allocation(n.arena) <= t.max_alloc &&
+                   SyclWorkspace::scratch_allocation(n.scratch) <= t.max_alloc &&
+                   others + ws.bytes_with(n.arena, n.scratch) + kLaterBytes <= static_cast<int64_t>(t.limit);
         };
         if (!fits(least)) return 0;
         int64_t lo = least, hi = most;  // a run's memory grows with its tokens

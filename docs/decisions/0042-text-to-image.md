@@ -99,7 +99,8 @@ on one B60 takes 48 s (1.19 s a step, its decoder 0.7 s) and vLLM-Omni on both B
   of a 2048 x 2048 decode (about 0.35 s a GB each way on that box's PCIe link, 23.5 s of decode against 9.8). The
   alternative, diffusers' tiled decoding (tiles of 256 pixels blended over 64), changes the image (each tile's
   attention sees only the tile) and was not taken.
-- The SYCL backend refuses an allocation past what the device holds (global_mem_size less 1/128, by device): Level
+- The SYCL backend refuses an allocation past what the device hands out (global_mem_size less 1/128, or a discrete
+  card's max_mem_alloc_size where the driver keeps more of it, by device): Level
   Zero hands out more and then loses the device at the first kernel that touches the rest (UR_RESULT_ERROR_DEVICE_LOST
   for every session on it), which a 1536 x 1024 image did before the stages.
 - Attention over the image's tokens has a kernel of its own (`sycl_long_attention.cpp`): every query over every key

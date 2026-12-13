@@ -58,7 +58,10 @@ TEST_CASE("misuse is refused with a named error") {
     const Value x = g.input("x", DType::F32, {kT, 12});
     CHECK_THROWS_AS(g.matmul(x, g.weight(w, "q")), xs::Error);
     CHECK_THROWS_AS(g.reshape(x, {kT, 5}), xs::Error);
-    CHECK_THROWS_AS(g.slice(x, 0, 0, 2), xs::Error);  // symbolic axis: only "last n"
+    // A symbolic axis takes the first n or the last n, not a range between them.
+    CHECK(g.type(g.slice(x, 0, 0, 2)).shape == Dims{2, 12});
+    CHECK(g.type(g.slice(x, 0, -4, kSliceEnd)).shape == Dims{4, 12});
+    CHECK_THROWS_AS(g.slice(x, 0, 2, 4), xs::Error);
     CHECK_THROWS_AS(g.input("x", DType::F32, {kT}), xs::Error);
     CHECK_THROWS_AS(g.weight(w, "missing"), xs::Error);
     const int slot = g.add_kv_slot(1, 12, 0, "s");

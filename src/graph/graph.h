@@ -64,7 +64,8 @@ enum class OpKind : uint8_t {
                 // Over NormAttrs::axis when it is not the last: each vector along that axis (a map's channels).
     LayerNorm,  // (x [..., D] [, w [D], b [D]]) -> (x - mean(x)) * (var(x) + eps)^-1/2 [* w + b], over last dim, f32
     Reshape,    // same element count; target may use kT / kL
-    Slice,      // python-style [begin, end) on one axis; a symbolic axis only supports "last n" (begin < 0, end = kSliceEnd)
+    Slice,      // python-style [begin, end) on one axis; a symbolic axis only supports "first n" (begin = 0, end > 0 on
+                // T) and "last n" (begin < 0, end = kSliceEnd)
     Transpose,  // out.shape[i] = x.shape[perm[i]]; any dtype
     Rope,       // (x [T, H, D], positions [T] or [T, S] int, inv_freq [R/(2S)] f32 [, pair_axes [R/2] int])
                 // -> [T, H, D]; T may be static; see below

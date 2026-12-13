@@ -26,6 +26,7 @@ xs::test::moe::Env device_env() {
 xs::test::moe::Env block_env() {
     xs::test::moe::Env env = device_env();
     env.block_rel = dev::is_f16() ? 2e-3 : 2e-5;
+    env.ops_rel = dev::is_f16() ? 4e-3 : 2e-5;
     if (dev::is_f16()) {
         env.compile = [](const xs::graph::Graph& g, const xs::WeightStore& w) {
             xs::SessionOptions o = dev::options();
