@@ -106,6 +106,14 @@ std::string mib(int64_t bytes) {
     return buf;
 }
 
+// An integrated GPU (it shares the system's memory, so streaming weights bounds its small matmuls).
+bool integrated_gpu(const sycl::device& d) {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    return d.get_info<sycl::info::device::host_unified_memory>();
+#pragma clang diagnostic pop
+}
+
 // This process's live allocations on one device, against what the device holds. Level Zero hands out more device
 // memory than there is and then loses the device (UR_RESULT_ERROR_DEVICE_LOST, every session on it gone) at the
 // first kernel that touches memory it cannot place: an allocation past the limit is refused here instead.
@@ -128,15 +136,11 @@ DeviceTally& tally(const sycl::device& d) {
         t->max_alloc = d.get_info<sycl::info::device::max_mem_alloc_size>();
         t->limit = total - total / 128;
         // A discrete card's driver keeps a share of the memory it reports (the Arc Pro B70 states 31.89 GiB, places
-        // 30.30 at most in one allocation): the largest allocation it names bounds what the KV cache, a step's arena
-        // and the weights take together, while a request past it returns nullptr rather than a refusal. An integrated
-        // GPU's largest allocation bounds one buffer only, not the memory its sessions share with the system (4 GiB
-        // against 86).
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wdeprecated-declarations"
-        const bool unified = d.get_info<sycl::info::device::host_unified_memory>();
-#pragma clang diagnostic pop
-        if (!unified && t->max_alloc > 0 && t->max_alloc < t->limit) t->limit = t->max_alloc;
+        // 30.30 at most in one allocation): when max_mem_alloc_size reflects the usable VRAM pool (>= total / 2), it
+        // bounds what the KV cache, a step's arena and the weights take together, while a request past it returns
+        // nullptr rather than a refusal. A smaller per-buffer cap (an integrated GPU's 4 GiB against 86, or a WDDM /
+        // older discrete driver cap) bounds single buffers only and is enforced per allocation below.
+        if (!integrated_gpu(d) && t->max_alloc >= total / 2 && t->max_alloc < t->limit) t->limit = t->max_alloc;
         t->name = d.get_info<sycl::info::device::name>();
     }
     return *t;
@@ -149,6 +153,8 @@ public:
     DeviceBuffer(sycl::queue& q, size_t bytes) : q_(&q), bytes_(bytes) {
         if (bytes == 0) return;
         DeviceTally& t = tally(q.get_device());
+        XS_CHECK(t.max_alloc == 0 || bytes <= t.max_alloc, "sycl: single buffer of ", bytes >> 20, " MiB exceeds ",
+                 t.name, "'s max_mem_alloc_size of ", t.max_alloc >> 20, " MiB");
         XS_CHECK(t.bytes.load() + bytes <= t.limit, "sycl: out of device memory: ", bytes >> 20, " MiB more on ",
                  t.name, " than the ", t.limit >> 20, " MiB it holds (", t.bytes.load() >> 20, " MiB already in ",
                  t.buffers.load(), " buffers)");
@@ -309,14 +315,6 @@ bool is_suffix_broadcast(const Dims& b, const Dims& out) {
         if (bd != out[d]) return false;
     }
     return true;
-}
-
-// An integrated GPU (it shares the system's memory, so streaming weights bounds its small matmuls).
-bool integrated_gpu(const sycl::device& d) {
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wdeprecated-declarations"
-    return d.get_info<sycl::info::device::host_unified_memory>();
-#pragma clang diagnostic pop
 }
 
 // How quantized matmuls run on a device. Up to kQuantGemmMaxRows rows quant_gemm, which dequantizes on the way, wins
@@ -7381,13 +7379,20 @@ public:
             return others + x.kv() + x.buffers + x.kv_scratch +
                    ws.bytes_with(static_cast<size_t>(x.arena), static_cast<size_t>(x.request));
         };
+        const auto fits_bill = [&](const Bill& x) {
+            const bool buffers_fit =
+                t.max_alloc == 0 ||
+                (SyclWorkspace::arena_allocation(static_cast<size_t>(x.arena)) <= t.max_alloc &&
+                 static_cast<size_t>(x.scratch) <= t.max_alloc && static_cast<size_t>(x.kv_scratch) <= t.max_alloc);
+            return buffers_fit && after(x) <= total;
+        };
         const auto refuse = [&](const std::string& why) {
             // The longest context, in steps of 1024 tokens, whose bill fits beside what is held (a step's arena
             // shrinks with the cache it reads).
             int64_t lo = 0, hi = context / 1024;
             while (lo < hi) {
                 const int64_t mid = (lo + hi + 1) / 2;
-                if (after(bill(mid * 1024)) <= total) {
+                if (fits_bill(bill(mid * 1024))) {
                     lo = mid;
                 } else {
                     hi = mid - 1;
@@ -7403,7 +7408,7 @@ public:
                  "sessions share, holds ", gib(ws.bytes()), " GiB)") : "", why, "; at most ", lo * 1024,
                  " tokens fit (or fewer bytes a token, --kv-dtype i8 or turbo4, or a smaller step, --prefill-chunk)");
         };
-        if (after(b) > total) refuse("");
+        if (!fits_bill(b)) refuse("");
         try {
             for (int64_t q = 0; q < sequences; ++q) {
                 shared_->use(q);
@@ -7447,8 +7452,10 @@ public:
             const auto others = static_cast<int64_t>(t.bytes.load()) - ws.bytes();
             // The arena and the scratch are one buffer each: a card that hands out less in one than in all of it at
             // once (an integrated GPU's 4 GiB against its 86) takes neither past that.
-            return SyclWorkspace::arena_allocation(n.arena) <= t.max_alloc &&
-                   SyclWorkspace::scratch_allocation(n.scratch) <= t.max_alloc &&
+            const bool buffers_fit = t.max_alloc == 0 ||
+                                     (SyclWorkspace::arena_allocation(n.arena) <= t.max_alloc &&
+                                      SyclWorkspace::scratch_allocation(n.scratch) <= t.max_alloc);
+            return buffers_fit &&
                    others + ws.bytes_with(n.arena, n.scratch) + kLaterBytes <= static_cast<int64_t>(t.limit);
         };
         if (!fits(least)) return 0;
