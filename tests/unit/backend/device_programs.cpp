@@ -170,4 +170,43 @@ TEST_SUITE("device programs" * doctest::skip(!dev::enabled())) {
             xs::test::session::segments(device_env(xs::quant::parse_kv_formats(kv)), 128);
         }
     }
+    TEST_CASE("a float input of another width is converted at upload, narrowed or widened, not refused") {
+        // A plan stores a value narrower than its graph declares (attention's keys and values at f16, a graph whose
+        // input is f16 at f32): the host tensor takes the graph's dtype and the upload converts it, to the same bytes
+        // the same values take when the graph declares that width.
+        xs::test::TensorRng rng(91);
+        const int64_t t = 6, heads = 2, dim = 64;
+        const xs::HostTensor q = rng.uniform(xs::DType::F32, {t, heads, dim});
+        const xs::HostTensor k16 = rng.uniform(xs::DType::F16, {t, heads, dim});
+        const xs::HostTensor v16 = rng.uniform(xs::DType::F16, {t, heads, dim});
+        const xs::HostTensor k32 = xs::HostTensor::from_vector(xs::DType::F32, k16.shape(), k16.to_f32());
+        const xs::HostTensor v32 = xs::HostTensor::from_vector(xs::DType::F32, v16.shape(), v16.to_f32());
+        xs::graph::AttentionAttrs attrs;
+        attrs.scale = 0.125f;
+        attrs.causal = false;
+        const auto attention_graph = [&](xs::DType kv) {
+            xs::graph::Graph g;
+            g.output("out", g.attention(g.input("q", xs::DType::F32, {t, heads, dim}),
+                                        g.input("k", kv, {t, heads, dim}), g.input("v", kv, {t, heads, dim}), attrs));
+            return g;
+        };
+        const xs::graph::Graph declared_f32 = attention_graph(xs::DType::F32);
+        const xs::graph::Graph declared_f16 = attention_graph(xs::DType::F16);
+        const auto run = [&](const xs::graph::Graph& g, xs::DType precision, const xs::HostTensor& q,
+                             const xs::HostTensor& k, const xs::HostTensor& v) {
+            xs::SessionOptions o = dev::options();
+            o.precision = precision;
+            xs::TensorMap out;
+            dev::backend().compile(g, xs::test::MemoryWeights{}, o)->run({{"q", q}, {"k", k}, {"v", v}}, out);
+            return out.at("out");
+        };
+        for (const xs::DType precision : {xs::DType::F16, xs::DType::F32}) {
+            CAPTURE(xs::dtype_name(precision));
+            // f16: the f32 tensors are narrowed into keys and values the plan stores f16. f32: the f16 tensors are
+            // widened into the f32 the plan stores.
+            const xs::HostTensor converted = run(declared_f32, precision, q, k32, v32);
+            const xs::HostTensor exact = run(declared_f16, precision, q, k16, v16);
+            CHECK(xs::test::max_abs_diff(converted, xs::test::to_f64(exact)) == 0.0);
+        }
+    }
 }

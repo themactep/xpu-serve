@@ -32,8 +32,10 @@ struct Env {
     double mm_atol = 1e-5;  // ops with an inner product over weights (expert matmuls, the block)
     double mm_rtol = 1e-4;
     // moe_block_fused: the error allowed (max |a - e| / max |e|); and, where the backend runs the block as one op,
-    // a compile that runs the graph's ops instead (it must match the reference too)
+    // a compile that runs the graph's ops instead (it must match the reference too, at `ops_rel`: f16's own rounding
+    // over the ops of a whole block is wider than the fused op's)
     double block_rel = 2e-5;
+    double ops_rel = 0;
     std::function<std::unique_ptr<Session>(const Graph&, const WeightStore&)> compile_ops;
 };
 
@@ -726,7 +728,9 @@ inline void moe_block_fused(const Env& env, const FusedCase& c) {
             TensorMap by_ops;
             ops->run({{"x", x}}, by_ops);
             const HostTensor& o = by_ops.at("out");
-            CHECK(max_rel(o, expected(true, true)) < env.block_rel);
+            const double ops_rel = max_rel(o, expected(true, true));
+            CAPTURE(ops_rel);
+            CHECK(ops_rel < (env.ops_rel > 0 ? env.ops_rel : env.block_rel));
         }
     }
 }
